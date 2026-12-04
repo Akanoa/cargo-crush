@@ -17,17 +17,22 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod analyze;
+
 const HELP: &str = "\
 cargo-crush: run a cargo command, then delete the build artifacts it made obsolete
 
 USAGE:
     cargo crush [CRUSH OPTIONS] <cargo subcommand> [ARGS...]
     cargo crush [CRUSH OPTIONS] gc          clean the current project without building
+    cargo crush analyze [--manifest-path <PATH>]
+                                            diagnose what makes this project slow or big to build
 
 EXAMPLES:
     cargo crush build --release
     cargo crush test -p foo -- --nocapture
     cargo crush gc --dry-run
+    cargo crush analyze
 
 CRUSH OPTIONS (must come before the cargo subcommand):
     --dry-run               show what would be deleted, delete nothing
@@ -55,6 +60,8 @@ struct Opts {
     max_age: Duration,
     verbose: bool,
     quiet: bool,
+    /// Compute what would be deleted without printing anything (used by analyze).
+    silent: bool,
 }
 
 fn env_flag(name: &str) -> bool {
@@ -84,6 +91,7 @@ fn main() -> ExitCode {
         max_age: Duration::from_secs(env_num("CARGO_CRUSH_MAX_AGE", 14) * 86400),
         verbose: env_flag("CARGO_CRUSH_VERBOSE"),
         quiet: env_flag("CARGO_CRUSH_QUIET"),
+        silent: false,
     };
 
     // Our own options come first, before the cargo subcommand.
@@ -126,6 +134,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Some("gc") => return gc(&cargo, &args[1..], &opts),
+        Some("analyze") => return analyze::run(&cargo, &args[1..], &opts),
         _ => {}
     }
 
@@ -626,7 +635,7 @@ fn disk_usage(p: &Path) -> u64 {
 
 fn remove(p: &Path, opts: &Opts, report: &mut Report) {
     report.bytes += disk_usage(p);
-    if opts.verbose || opts.dry_run {
+    if !opts.silent && (opts.verbose || opts.dry_run) {
         eprintln!("  {} {}", if opts.dry_run { "would remove" } else { "removing" }, p.display());
     }
     if !opts.dry_run {

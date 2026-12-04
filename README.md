@@ -49,7 +49,52 @@ cargo crush run --bin server
 
 cargo crush gc              # clean the current project without building
 cargo crush --dry-run gc    # show what would be deleted
+cargo crush analyze         # diagnose what makes this project slow or big to build
 ```
+
+### `cargo crush analyze`
+
+A read-only check of the project, each finding with its cause and its fix:
+
+```console
+$ cargo crush analyze
+Analyzing /home/me/myapp (3 package(s), rustc 1.100.1)
+
+warning: dev and test builds carry `full` debug info
+  --> default: no `debug` in [profile.dev], so `full`
+   | debug info is usually most of the size of every binary and test executable,
+   | and most of the work of each link: it is paid on every rebuild
+   = fix: [profile.dev]
+          debug = "line-tables-only"   # backtraces keep file:line
+          ...
+
+warning: `myapp` has 22 integration test programs
+  --> /home/me/myapp/crates/myapp/tests
+   ...
+
+warning: target directory: 118.4 GiB, of which 94.5 GiB is stale
+   ...
+summary: 5 warning(s), 2 note(s)
+```
+
+| Check | Level |
+|---|---|
+| full or limited debug info in dev/test builds, and for dependencies | warning |
+| `lto`, `codegen-units` < 16, `incremental = false`, `opt-level` > 0 in dev/test | warning |
+| 3+ integration test files in a package (one executable each) | warning |
+| sqlx `query!` macros without `.sqlx/` offline data (builds hit the database) | warning |
+| `RUSTFLAGS` set in the environment (artifacts rebuilt whenever a tool lacks it) | warning |
+| stale artifacts in the target directory (what `cargo crush gc` would free) | warning above 1 GiB or 25% |
+| per-package `opt-level` overrides in dev | note |
+| 4+ examples (all built by `cargo test`), 5+ binaries | note |
+| crates over 40k lines in `src/` | note |
+| 3+ dependencies compiled in several versions | note |
+| rust-analyzer sharing `target/` (VS Code / Zed settings) | note |
+| `target-cpu=native` in rustflags; old toolchain linking with ld.bfd | note |
+
+Profile settings are resolved like cargo does: `CARGO_PROFILE_*` environment
+variables, then `.cargo/config.toml` files from the current directory up to
+`$CARGO_HOME`, then the workspace `Cargo.toml`; `test` inherits from `dev`.
 
 ### Options
 
