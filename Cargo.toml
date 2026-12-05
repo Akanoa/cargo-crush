@@ -1,6 +1,6 @@
 [package]
 name = "cargo-crush"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Run a cargo command, then delete the build artifacts it made obsolete"
 license = "MIT OR Apache-2.0"
