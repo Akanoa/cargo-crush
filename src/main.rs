@@ -252,7 +252,7 @@ fn run(cargo: &str, args: Vec<String>, opts: &Opts) -> ExitCode {
     };
 
     if status.success() && live.ok {
-        crush_after_build(&live, start, opts);
+        crush_after_build(&live, &command_signature(&build_args), start, opts);
     }
 
     match plan {
@@ -562,7 +562,8 @@ fn scan_profile(p: &Path) -> BTreeMap<String, Unit> {
 }
 
 // ---------------------------------------------------------------------------
-// State: when each unit was last used through cargo-crush
+// State, per profile dir: when each unit was last used through cargo-crush, and
+// which units each kind of command used the last time it ran.
 // ---------------------------------------------------------------------------
 
 const STATE_FILE: &str = ".crush-state.json";
@@ -571,25 +572,133 @@ fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-fn load_state(p: &Path) -> HashMap<String, u64> {
-    fs::read(p.join(STATE_FILE))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| {
-            v.as_object().map(|o| {
-                o.iter().filter_map(|(k, v)| v.as_u64().map(|n| (k.clone(), n))).collect()
-            })
-        })
-        .unwrap_or_default()
+#[derive(Default)]
+struct State {
+    /// unit hash -> last time a tracked build used it. A unit missing here was
+    /// never seen by cargo-crush (plain cargo, rust-analyzer, before install).
+    units: HashMap<String, u64>,
+    /// command signature (see `command_signature`) -> its last use.
+    commands: BTreeMap<String, CommandUse>,
 }
 
-fn save_state(p: &Path, state: &HashMap<String, u64>) {
-    let obj: serde_json::Map<String, serde_json::Value> =
-        state.iter().map(|(k, v)| (k.clone(), (*v).into())).collect();
+struct CommandUse {
+    last: u64,
+    hashes: BTreeSet<String>,
+}
+
+fn load_state(p: &Path) -> State {
+    let Some(v) = fs::read(p.join(STATE_FILE)).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+    else {
+        return State::default();
+    };
+    let nums = |o: &serde_json::Map<String, serde_json::Value>| -> HashMap<String, u64> {
+        o.iter().filter_map(|(k, v)| v.as_u64().map(|n| (k.clone(), n))).collect()
+    };
+    match v.get("units").and_then(|u| u.as_object()) {
+        // version 2
+        Some(units) => State {
+            units: nums(units),
+            commands: v["commands"]
+                .as_object()
+                .map(|o| {
+                    o.iter()
+                        .map(|(sig, c)| {
+                            let hashes = c["hashes"]
+                                .as_array()
+                                .map(|a| a.iter().filter_map(|h| h.as_str().map(String::from)).collect())
+                                .unwrap_or_default();
+                            (sig.clone(), CommandUse { last: c["last"].as_u64().unwrap_or(0), hashes })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        },
+        // version 1 (0.2.x): a flat {hash: last_used} object
+        None => State { units: v.as_object().map(nums).unwrap_or_default(), commands: BTreeMap::new() },
+    }
+}
+
+fn save_state(p: &Path, state: &State) {
+    use serde_json::{Value, json};
+    let units: serde_json::Map<String, Value> = state.units.iter().map(|(k, v)| (k.clone(), (*v).into())).collect();
+    let commands: serde_json::Map<String, Value> = state
+        .commands
+        .iter()
+        .map(|(sig, c)| (sig.clone(), json!({ "last": c.last, "hashes": c.hashes })))
+        .collect();
+    let doc = json!({ "version": 2, "units": units, "commands": commands });
     let tmp = p.join(".crush-state.json.tmp");
-    if fs::write(&tmp, serde_json::Value::Object(obj).to_string()).is_ok() {
+    if fs::write(&tmp, doc.to_string()).is_ok() {
         let _ = fs::rename(&tmp, p.join(STATE_FILE));
     }
+}
+
+/// What makes two invocations "the same command" for the purpose of keeping
+/// their artifacts: the subcommand and the options that select what is built and
+/// how (-p, --features, --release, --target, ...). Verbosity, test filters, job
+/// counts, `--no-run` and the like are left out. Flags from the environment
+/// (RUSTFLAGS) and the toolchain are left out on purpose: changing them
+/// supersedes the command's previous artifacts instead of adding a variant.
+fn command_signature(args: &[String]) -> String {
+    const DROP: &[&str] = &[
+        "-v", "-vv", "-vvv", "--verbose", "-q", "--quiet", "--no-run", "--timings", "--offline", "--frozen",
+        "--locked", "--keep-going", "--future-incompat-report", "--ignore-rust-version", "--no-fail-fast",
+    ];
+    const DROP_VALUE: &[&str] = &["--color", "-j", "--jobs", "--message-format"];
+    const KEEP_VALUE: &[&str] = &[
+        "-p", "--package", "-F", "--features", "--exclude", "--bin", "--example", "--test", "--bench", "--target",
+        "--profile", "--manifest-path", "--config", "-Z", "--target-dir", "-C",
+    ];
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let si = subcommand_index(&args[..end]);
+    let sub = match si.map(|i| args[i].as_str()) {
+        Some("build" | "b" | "run" | "r") => "build",
+        Some("test" | "t") => "test",
+        Some("check" | "c") => "check",
+        Some("doc" | "d") => "doc",
+        Some(other) => other,
+        None => "",
+    };
+    let mut kept: Vec<String> = vec![];
+    let mut i = 0;
+    while i < end {
+        let a = args[i].as_str();
+        i += 1;
+        if Some(i - 1) == si || a.starts_with('+') {
+            continue;
+        }
+        let name = a.split_once('=').map_or(a, |(n, _)| n);
+        let inline = a.contains('=') && a.starts_with("--");
+        if DROP.contains(&a) || name == "--timings" {
+            continue;
+        }
+        if DROP_VALUE.contains(&name) {
+            if !inline {
+                i += 1;
+            }
+            continue;
+        }
+        if KEEP_VALUE.contains(&name) {
+            if inline {
+                kept.push(a.to_string());
+            } else {
+                kept.push(format!("{a}={}", args.get(i).map(String::as_str).unwrap_or("")));
+                i += 1;
+            }
+            continue;
+        }
+        if a.starts_with('-') {
+            kept.push(a.to_string());
+        }
+        // Positional arguments (test name filters) do not change what is built.
+    }
+    kept.sort();
+    let mut sig = sub.to_string();
+    for k in kept {
+        sig.push(' ');
+        sig.push_str(&k);
+    }
+    sig
 }
 
 // ---------------------------------------------------------------------------
@@ -632,6 +741,9 @@ struct Report {
     /// For --verbose: what was looked at.
     profiles: usize,
     live_units: usize,
+    /// Units kept because another command still uses them.
+    kept_for_others: usize,
+    other_commands: BTreeSet<String>,
 }
 
 fn disk_usage(p: &Path) -> u64 {
@@ -659,11 +771,14 @@ fn remove(p: &Path, opts: &Opts, report: &mut Report) {
     }
 }
 
-/// `live`: hashes known to be in use. `None` means "no build ran" (gc): then the
-/// most recently used unit of each identity is treated as live.
+/// `live`: hashes used by the build that just ran, as command `command`. `None`
+/// means "no build ran" (gc). Units used by any command that ran within
+/// `--max-age` are kept; a unit cargo-crush never saw keeps its newest copy per
+/// identity until the age rule takes it.
 fn crush_profile(
     p: &Path,
     live: Option<&HashSet<String>>,
+    command: Option<&str>,
     unresolved_pkgs: &HashSet<String>,
     build_start: Option<SystemTime>,
     opts: &Opts,
@@ -676,16 +791,32 @@ fn crush_profile(
     let units = scan_profile(p);
     let mut state = load_state(p);
     let now = now_secs();
+    let cutoff = now.saturating_sub(opts.max_age.as_secs());
     let empty = HashSet::new();
     let live_set = live.unwrap_or(&empty);
+    // Units never seen by a tracked build, before this one.
+    let unknown: HashSet<&String> = units.keys().filter(|h| !state.units.contains_key(*h)).collect();
     for h in live_set {
-        state.insert(h.clone(), now);
+        state.units.insert(h.clone(), now);
     }
+    if let Some(sig) = command
+        && !live_set.is_empty()
+    {
+        state.commands.insert(sig.to_string(), CommandUse { last: now, hashes: live_set.iter().cloned().collect() });
+    }
+    state.commands.retain(|_, c| c.last >= cutoff);
+    // Everything some recent command still uses.
+    let mut used_by: HashMap<&String, Vec<&String>> = HashMap::new();
+    for (sig, c) in &state.commands {
+        for h in &c.hashes {
+            used_by.entry(h).or_default().push(sig);
+        }
+    }
+    let referenced = |h: &String| live_set.contains(h) || used_by.contains_key(h);
     let last_used = |h: &str, u: &Unit| -> u64 {
         let m = u.mtime.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        state.get(h).copied().unwrap_or(0).max(m)
+        state.units.get(h).copied().unwrap_or(0).max(m)
     };
-    let cutoff = now.saturating_sub(opts.max_age.as_secs());
 
     let mut doomed: BTreeSet<String> = BTreeSet::new();
     // When the live unit is unknown (gc, or a build artifact that could not be
@@ -702,24 +833,38 @@ fn crush_profile(
     }
     for hashes in groups.values() {
         let pkg = &units[hashes[0]].pkg;
-        let mut stale: Vec<&String> = hashes.iter().copied().filter(|h| !live_set.contains(*h)).collect();
-        let any_live = stale.len() < hashes.len();
-        let presume = live.is_none() || (!any_live && unresolved_pkgs.contains(pkg));
-        let keep = match live {
-            _ if presume => opts.keep + 1, // the newest one is presumably the live one
-            Some(_) if !any_live => continue, // this build didn't touch it
-            _ => opts.keep,
+        let any_live = hashes.iter().any(|h| live_set.contains(*h));
+        let any_referenced = hashes.iter().any(|h| referenced(h));
+        // The live unit is unknown: gc with no history for this unit, or a build
+        // artifact that could not be traced to its unit.
+        let presume = match live {
+            None => !any_referenced,
+            Some(_) => !any_live && unresolved_pkgs.contains(pkg),
         };
+        if live.is_some() && !any_live && !presume {
+            continue; // this build didn't touch it
+        }
+        for h in hashes.iter().filter(|h| !live_set.contains(**h) && referenced(h)) {
+            report.kept_for_others += 1;
+            report.other_commands.extend(used_by.get(*h).into_iter().flatten().map(|s| (*s).clone()));
+        }
+        let mut stale: Vec<&String> = hashes.iter().copied().filter(|h| !referenced(h)).collect();
         stale.sort_by_key(|h| std::cmp::Reverse(last_used(h, &units[*h])));
         if presume {
             presumed_live.extend(stale.first().map(|h| (*h).clone()));
         }
-        doomed.extend(stale.into_iter().skip(keep).cloned());
+        // A variant cargo-crush never saw may belong to a command not run through
+        // it yet: its newest copy waits for the age rule.
+        let spared_unknown = stale.iter().find(|h| unknown.contains(**h)).map(|h| (*h).clone());
+        let keep = opts.keep + usize::from(presume);
+        doomed.extend(
+            stale.into_iter().filter(|h| Some(*h) != spared_unknown.as_ref()).skip(keep).cloned(),
+        );
     }
 
     // 2. Anything unused for too long (also incomplete units with no fingerprint).
     for (h, u) in &units {
-        if !live_set.contains(h) && !presumed_live.contains(h) && last_used(h, u) < cutoff {
+        if !referenced(h) && !presumed_live.contains(h) && last_used(h, u) < cutoff {
             doomed.insert(h.clone());
         }
     }
@@ -729,9 +874,12 @@ fn crush_profile(
             remove(path, opts, report);
         }
         report.units += 1;
-        state.remove(h);
+        state.units.remove(h);
     }
-    state.retain(|h, _| units.contains_key(h));
+    state.units.retain(|h, _| units.contains_key(h) && !doomed.contains(h));
+    for c in state.commands.values_mut() {
+        c.hashes.retain(|h| units.contains_key(h) && !doomed.contains(h));
+    }
     if !opts.dry_run {
         save_state(p, &state);
     }
@@ -841,7 +989,7 @@ fn resolve_uplifted(file: &Path, pkg: &str, scanned: &[(PathBuf, BTreeMap<String
     by_name.into_iter().filter(|(_, _, a)| same_content(a, file)).map(|(p, h, _)| (p, h)).collect()
 }
 
-fn crush_after_build(live: &Live, start: SystemTime, opts: &Opts) {
+fn crush_after_build(live: &Live, command: &str, start: SystemTime, opts: &Opts) {
     // Profiles that hold the units of this build (a bin-only build reports nothing
     // but uplifted paths), plus their siblings (age-based only).
     let mut profiles: BTreeSet<PathBuf> = live.hashes.keys().cloned().collect();
@@ -880,7 +1028,7 @@ fn crush_after_build(live: &Live, start: SystemTime, opts: &Opts) {
         let live_here = hashes.get(p).unwrap_or(&empty);
         report.live_units += live_here.len();
         report.profiles += 1;
-        crush_profile(p, Some(live_here), &unresolved, Some(start), opts, &mut report);
+        crush_profile(p, Some(live_here), Some(command), &unresolved, Some(start), opts, &mut report);
     }
     print_report(&report, opts);
 }
@@ -909,7 +1057,7 @@ fn gc(cargo: &str, extra: &[String], opts: &Opts) -> ExitCode {
     let mut report = Report::default();
     for root in roots {
         for p in profiles_under(&root) {
-            crush_profile(&p, None, &HashSet::new(), None, opts, &mut report);
+            crush_profile(&p, None, None, &HashSet::new(), None, opts, &mut report);
         }
     }
     print_report(&report, opts);
@@ -935,6 +1083,14 @@ fn print_report(r: &Report, opts: &Opts) {
     }
     if opts.quiet {
         return;
+    }
+    if opts.verbose && r.kept_for_others > 0 {
+        let cmds: Vec<String> = r.other_commands.iter().map(|c| format!("`{c}`")).collect();
+        eprintln!(
+            "cargo-crush: kept {} unit(s) still used by other commands: {}",
+            r.kept_for_others,
+            cmds.join(", ")
+        );
     }
     if r.units == 0 && r.caches == 0 {
         if opts.verbose {
@@ -1051,6 +1207,36 @@ mod tests {
         assert!(handle_message(msg, &mut live));
         assert!(live.uplifted.is_empty());
         assert!(live.hashes[Path::new("/x/target/debug")].contains("a470ebe7329fb237"));
+    }
+
+    fn sig(args: &[&str]) -> String {
+        command_signature(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn command_signatures() {
+        // Same command: verbosity, filters, --no-run, jobs, toolchain, run vs build.
+        assert_eq!(sig(&["test"]), "test");
+        assert_eq!(sig(&["+1.93", "t", "-v", "--no-run", "-j", "4", "scale", "--", "--nocapture"]), "test");
+        assert_eq!(sig(&["run", "--bin", "srv", "--", "--port", "1"]), sig(&["build", "--bin", "srv"]));
+        assert_eq!(sig(&["build", "--color=always", "--message-format", "short"]), "build");
+        // Different commands: what is selected and how it is built.
+        assert_eq!(sig(&["test", "-p", "web", "--release"]), "test --release -p=web");
+        assert_eq!(sig(&["test", "--release", "-p", "web"]), sig(&["test", "-p", "web", "--release"]));
+        assert_ne!(sig(&["build", "--features", "x"]), sig(&["build"]));
+        assert_ne!(sig(&["build", "--target=wasm32-unknown-unknown"]), sig(&["build"]));
+        assert_ne!(sig(&["check"]), sig(&["clippy"]));
+    }
+
+    #[test]
+    fn state_v1_is_still_read() {
+        let p = scratch("statev1");
+        write(&p.join(STATE_FILE), br#"{"0123456789abcdef": 42}"#);
+        let st = load_state(&p);
+        assert_eq!(st.units.get("0123456789abcdef"), Some(&42));
+        assert!(st.commands.is_empty());
+        save_state(&p, &st);
+        assert_eq!(load_state(&p).units.get("0123456789abcdef"), Some(&42));
     }
 
     #[test]
