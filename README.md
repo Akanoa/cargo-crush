@@ -117,17 +117,31 @@ Options come **before** the cargo subcommand.
    messages on stdout list every unit the build used, fresh or rebuilt, with
    its hash. Uplifted artifacts (`target/debug/mybin`) are matched to their
    unit by inode when cargo hardlinks them, else by name, size and content.
-2. **Group.** Every unit in the profile directory is identified by
+2. **Remember per command.** The units are recorded under the command's
+   *signature*: the subcommand plus the options that select what is built and
+   how (`-p`, `--features`, `--release`, `--target`, `--profile`…), e.g.
+   `test`, `build --release`, `test -p web`. Verbosity, test filters, `-j`,
+   `--no-run` are ignored, and `run` counts as `build`.
+3. **Group.** Every unit in the profile directory is identified by
    *package + targets + mode*: e.g. `serde lib-serde full` or
    `myapp test-integration-test-api full`. `check` (rmeta only) and `build`
-   copies are different identities, so alternating `cargo check` and
-   `cargo test` never causes rebuilds.
-3. **Crush.** In each group touched by the build, every hash the build did not
-   use is deleted: old dependency versions, artifacts from old toolchains,
-   previous versions of test executables.
-4. **Age.** Units not used for `--max-age` days are deleted, whatever they are.
-   The last use of each unit is recorded in `<profile>/.crush-state.json`.
-5. **Incremental.** Incremental caches cannot be mapped to units, so per crate
+   copies are different identities.
+4. **Crush.** In each group touched by the build, a unit is deleted when **no
+   command run within `--max-age` still uses it**: old dependency versions,
+   artifacts from old toolchains, previous versions of test executables.
+   Variants that different commands need side by side are kept: `cargo build`
+   and `cargo test` often build the same crate with different features
+   (dev-dependencies enable more of them), and alternating the two never
+   recompiles anything. Changing `RUSTFLAGS` or the toolchain does not make a
+   new command: it supersedes the command's previous units.
+   A unit cargo-crush never saw (built by plain cargo or rust-analyzer, or
+   before you installed it) keeps its newest copy per group until the age rule
+   takes it, so a command you have not yet run through cargo-crush does not
+   pay a rebuild.
+5. **Age.** Units not used for `--max-age` days are deleted, whatever they are.
+   The last use of each unit and of each command is recorded in
+   `<profile>/.crush-state.json`.
+6. **Incremental.** Incremental caches cannot be mapped to units, so per crate
    name the caches touched by this build plus the `--keep-incremental` most
    recent ones are kept.
 
@@ -139,9 +153,19 @@ incomplete).
 so test colors and interactive programs behave as usual. The second cargo
 invocation finds everything fresh and costs a fraction of a second.
 
-`gc` has no build to learn from: in each group it keeps the most recently used
-unit and deletes the others, and that unit is also spared by the age rule, so a
-project untouched for months is never emptied.
+`gc` has no build to learn from, so it relies on that history: units used by a
+recent command are kept. In a group no command uses, it keeps the most recently
+used unit and deletes the others, and that unit is also spared by the age rule,
+so a project untouched for months is never emptied. On a target directory
+cargo-crush has never tracked, that is a guess: if you alternate commands that
+need different variants, `cargo crush --keep 1 gc` keeps one more per group.
+
+`--verbose` tells what was kept for other commands:
+
+```console
+cargo-crush: kept 42 unit(s) still used by other commands: `build`
+     Crushed nothing: 497 unit(s) in use, 2 profile dir(s) checked
+```
 
 ### Safety
 

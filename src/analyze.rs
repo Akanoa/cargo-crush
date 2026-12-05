@@ -608,7 +608,7 @@ fn check_target_dirs(meta: &Json, opts: &Opts, findings: &mut Vec<Finding>) {
     for root in &roots {
         total += disk_usage(root);
         for p in profiles_under(root) {
-            crush_profile(&p, None, &HashSet::new(), None, &quiet, &mut report);
+            crush_profile(&p, None, None, &HashSet::new(), None, &quiet, &mut report);
         }
     }
     if total == 0 {
