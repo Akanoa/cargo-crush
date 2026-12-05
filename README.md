@@ -116,7 +116,7 @@ Options come **before** the cargo subcommand.
    Diagnostics are still rendered by cargo on stderr as usual; the JSON
    messages on stdout list every unit the build used, fresh or rebuilt, with
    its hash. Uplifted artifacts (`target/debug/mybin`) are matched to their
-   unit by inode, since cargo hardlinks them.
+   unit by inode when cargo hardlinks them, else by name, size and content.
 2. **Group.** Every unit in the profile directory is identified by
    *package + targets + mode*: e.g. `serde lib-serde full` or
    `myapp test-integration-test-api full`. `check` (rmeta only) and `build`
@@ -160,8 +160,10 @@ project untouched for months is never emptied.
   If it uses other features than your terminal builds, its copies may be
   crushed and rebuilt. Give it its own directory:
   `"rust-analyzer.cargo.targetDir": true`.
-- If an uplifted artifact was copied instead of hardlinked (cross-filesystem
-  target dir), its package is left alone.
+- Uplifted artifacts (`target/debug/mybin`) are matched to their unit by inode
+  when cargo hardlinks them, else by name, size and content (cargo copies them
+  on macOS). If none matches, the newest copy of each unit of that package is
+  kept, as `gc` does.
 - `--message-format=short`/`human` disables tracking: the command just runs.
 
 ## Reducing what gets built in the first place

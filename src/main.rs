@@ -324,8 +324,17 @@ fn handle_message(line: &[u8], live: &mut Live) -> bool {
             if let Some(e) = v["executable"].as_str() {
                 paths.push(e);
             }
-            for p in paths {
-                record_path(Path::new(p), &pkg, live);
+            // One message is one unit. If any of its paths carries the unit hash, the
+            // hash-less ones (target/debug/libfoo.rlib) are uplifted copies of it.
+            let located: Vec<(PathBuf, String)> = paths.iter().filter_map(|p| locate(Path::new(p))).collect();
+            if located.is_empty() {
+                for p in paths {
+                    live.uplifted.push((PathBuf::from(p), pkg.clone()));
+                }
+            } else {
+                for (p, h) in located {
+                    live.hashes.entry(p).or_default().insert(h);
+                }
             }
             true
         }
@@ -620,6 +629,9 @@ struct Report {
     caches: usize,
     bytes: u64,
     skipped_busy: Vec<PathBuf>,
+    /// For --verbose: what was looked at.
+    profiles: usize,
+    live_units: usize,
 }
 
 fn disk_usage(p: &Path) -> u64 {
@@ -652,7 +664,7 @@ fn remove(p: &Path, opts: &Opts, report: &mut Report) {
 fn crush_profile(
     p: &Path,
     live: Option<&HashSet<String>>,
-    unsafe_pkgs: &HashSet<String>,
+    unresolved_pkgs: &HashSet<String>,
     build_start: Option<SystemTime>,
     opts: &Opts,
     report: &mut Report,
@@ -676,8 +688,9 @@ fn crush_profile(
     let cutoff = now.saturating_sub(opts.max_age.as_secs());
 
     let mut doomed: BTreeSet<String> = BTreeSet::new();
-    // gc: the newest unit of each identity stands in for the live one, and is
-    // also spared by the age rule (an untouched project must not be emptied).
+    // When the live unit is unknown (gc, or a build artifact that could not be
+    // traced to its unit), the newest unit of each identity stands in for it, and
+    // is also spared by the age rule (an untouched project must not be emptied).
     let mut presumed_live: HashSet<String> = HashSet::new();
 
     // 1. Superseded versions of the same unit.
@@ -689,17 +702,16 @@ fn crush_profile(
     }
     for hashes in groups.values() {
         let pkg = &units[hashes[0]].pkg;
-        if unsafe_pkgs.contains(pkg) {
-            continue;
-        }
         let mut stale: Vec<&String> = hashes.iter().copied().filter(|h| !live_set.contains(*h)).collect();
+        let any_live = stale.len() < hashes.len();
+        let presume = live.is_none() || (!any_live && unresolved_pkgs.contains(pkg));
         let keep = match live {
-            Some(_) if stale.len() == hashes.len() => continue, // this build didn't touch it
-            Some(_) => opts.keep,
-            None => opts.keep + 1, // gc: the newest one is presumably the live one
+            _ if presume => opts.keep + 1, // the newest one is presumably the live one
+            Some(_) if !any_live => continue, // this build didn't touch it
+            _ => opts.keep,
         };
         stale.sort_by_key(|h| std::cmp::Reverse(last_used(h, &units[*h])));
-        if live.is_none() {
+        if presume {
             presumed_live.extend(stale.first().map(|h| (*h).clone()));
         }
         doomed.extend(stale.into_iter().skip(keep).cloned());
@@ -735,7 +747,7 @@ fn crush_profile(
     }
     let cutoff_t = UNIX_EPOCH + Duration::from_secs(cutoff);
     for mut dirs in by_crate.into_values() {
-        dirs.sort_by(|a, b| b.0.cmp(&a.0));
+        dirs.sort_by_key(|d| std::cmp::Reverse(d.0));
         for (i, (t, path)) in dirs.iter().enumerate() {
             let touched_now = build_start.is_some_and(|s| *t >= s);
             if !touched_now && (i >= opts.keep_incremental || *t < cutoff_t) {
@@ -770,38 +782,94 @@ fn root_of(p: &Path) -> Option<PathBuf> {
     p.ancestors().skip(1).take(3).find(|a| a.join("CACHEDIR.TAG").exists()).map(Path::to_path_buf)
 }
 
+/// The profile dir holding an uplifted artifact: target/debug/mybin -> target/debug,
+/// target/debug/examples/foo -> target/debug.
+fn profile_of(file: &Path) -> Option<PathBuf> {
+    file.ancestors().skip(1).take(3).find(|a| a.join(".cargo-lock").exists()).map(Path::to_path_buf)
+}
+
+/// Is `artifact` (a file inside a unit) the source of the uplifted file `uplifted`?
+/// Same name (new layout: out/mybin), or the same name with the unit hash
+/// (out/libfoo-<hash>.rlib, deps/mybin-<hash>).
+fn same_artifact_name(artifact: &str, uplifted: &str) -> bool {
+    artifact == uplifted || hash_in_name(artifact).is_some_and(|h| artifact.replacen(&format!("-{h}"), "", 1) == uplifted)
+}
+
+fn same_content(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+    let (Ok(fa), Ok(fb)) = (File::open(a), File::open(b)) else { return false };
+    let (mut ra, mut rb) = (BufReader::with_capacity(1 << 16, fa), BufReader::with_capacity(1 << 16, fb));
+    let (mut ba, mut bb) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
+    loop {
+        let na = match ra.read(&mut ba) {
+            Ok(n) => n,
+            Err(_) => return false,
+        };
+        if na == 0 {
+            return rb.read(&mut bb[..1]).map(|n| n == 0).unwrap_or(false);
+        }
+        if rb.read_exact(&mut bb[..na]).is_err() || ba[..na] != bb[..na] {
+            return false;
+        }
+    }
+}
+
+/// Units an uplifted artifact comes from. Cargo hardlinks it when it can (same
+/// inode); otherwise it is a copy (e.g. macOS, cargo 1.100), matched by name, size
+/// and content. Several matches (identical outputs) are all returned.
+fn resolve_uplifted(file: &Path, pkg: &str, scanned: &[(PathBuf, BTreeMap<String, Unit>)]) -> Vec<(PathBuf, String)> {
+    let Ok(meta) = fs::metadata(file) else { return vec![] };
+    let mut by_name = vec![];
+    let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    for (p, units) in scanned {
+        for (h, u) in units {
+            if !u.pkg.is_empty() && u.pkg != pkg {
+                continue;
+            }
+            for a in &u.artifacts {
+                let Ok(am) = fs::metadata(a) else { continue };
+                if (am.dev(), am.ino()) == (meta.dev(), meta.ino()) {
+                    return vec![(p.clone(), h.clone())];
+                }
+                let aname = a.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if am.len() == meta.len() && same_artifact_name(aname, name) {
+                    by_name.push((p.clone(), h.clone(), a.clone()));
+                }
+            }
+        }
+    }
+    by_name.into_iter().filter(|(_, _, a)| same_content(a, file)).map(|(p, h, _)| (p, h)).collect()
+}
+
 fn crush_after_build(live: &Live, start: SystemTime, opts: &Opts) {
-    // Profiles that hold the units of this build, plus their siblings (age-based only).
+    // Profiles that hold the units of this build (a bin-only build reports nothing
+    // but uplifted paths), plus their siblings (age-based only).
     let mut profiles: BTreeSet<PathBuf> = live.hashes.keys().cloned().collect();
+    profiles.extend(live.uplifted.iter().filter_map(|(f, _)| profile_of(f)));
     let roots: BTreeSet<PathBuf> = profiles.iter().filter_map(|p| root_of(p)).collect();
     for r in &roots {
         profiles.extend(profiles_under(r));
     }
 
-    // Resolve uplifted artifacts (target/debug/mybin) by inode to their unit.
+    // Resolve uplifted artifacts (target/debug/mybin) to their unit.
     let mut hashes = live.hashes.clone();
-    let mut unsafe_pkgs = HashSet::new();
+    let mut unresolved = HashSet::new();
     if !live.uplifted.is_empty() {
-        let mut by_inode: HashMap<(u64, u64), (PathBuf, String)> = HashMap::new();
-        for p in &profiles {
-            for (h, u) in scan_profile(p) {
-                for a in &u.artifacts {
-                    if let Ok(m) = fs::metadata(a) {
-                        by_inode.insert((m.dev(), m.ino()), (p.clone(), h.clone()));
-                    }
-                }
-            }
-        }
+        let scanned: Vec<(PathBuf, BTreeMap<String, Unit>)> =
+            profiles.iter().map(|p| (p.clone(), scan_profile(p))).collect();
         for (file, pkg) in &live.uplifted {
-            match fs::metadata(file).ok().and_then(|m| by_inode.get(&(m.dev(), m.ino()))) {
-                Some((p, h)) => {
-                    hashes.entry(p.clone()).or_default().insert(h.clone());
+            let found = resolve_uplifted(file, pkg, &scanned);
+            if found.is_empty() {
+                if opts.verbose {
+                    eprintln!(
+                        "cargo-crush: cannot tell which unit produced {}; keeping the newest copies of `{pkg}`",
+                        file.display()
+                    );
                 }
-                // Copied rather than hardlinked: we can't tell which unit is live,
-                // so leave this package alone.
-                None => {
-                    unsafe_pkgs.insert(pkg.clone());
-                }
+                unresolved.insert(pkg.clone());
+            }
+            for (p, h) in found {
+                hashes.entry(p).or_default().insert(h);
             }
         }
     }
@@ -810,7 +878,9 @@ fn crush_after_build(live: &Live, start: SystemTime, opts: &Opts) {
     let empty = HashSet::new();
     for p in &profiles {
         let live_here = hashes.get(p).unwrap_or(&empty);
-        crush_profile(p, Some(live_here), &unsafe_pkgs, Some(start), opts, &mut report);
+        report.live_units += live_here.len();
+        report.profiles += 1;
+        crush_profile(p, Some(live_here), &unresolved, Some(start), opts, &mut report);
     }
     print_report(&report, opts);
 }
@@ -863,7 +933,16 @@ fn print_report(r: &Report, opts: &Opts) {
             eprintln!("cargo-crush: {} is in use by another cargo, skipped", p.display());
         }
     }
-    if opts.quiet || (r.units == 0 && r.caches == 0) {
+    if opts.quiet {
+        return;
+    }
+    if r.units == 0 && r.caches == 0 {
+        if opts.verbose {
+            eprintln!(
+                "\x1b[1;32m     Crushed\x1b[0m nothing: {} unit(s) in use, {} profile dir(s) checked",
+                r.live_units, r.profiles
+            );
+        }
         return;
     }
     let verb = if opts.dry_run { "would free" } else { "freed" };
@@ -911,6 +990,67 @@ mod tests {
         assert_eq!(package_name("registry+https://github.com/rust-lang/crates.io-index#serde@1.0.1"), "serde");
         assert_eq!(package_name("path+file:///x/demo#0.1.0"), "demo");
         assert_eq!(package_name("serde 1.0.1 (registry+https://x)"), "serde");
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = env::temp_dir().join(format!("cargo-crush-unit-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn write(p: &Path, content: &[u8]) {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, content).unwrap();
+    }
+
+    #[test]
+    fn artifact_names() {
+        assert!(same_artifact_name("demobin", "demobin"));
+        assert!(same_artifact_name("libdemo-a470ebe7329fb237.rlib", "libdemo.rlib"));
+        assert!(same_artifact_name("demobin-5924d2bae08038d1", "demobin"));
+        assert!(!same_artifact_name("libdemo-a470ebe7329fb237.rmeta", "libdemo.rlib"));
+        assert!(!same_artifact_name("other", "demobin"));
+    }
+
+    /// Issue #1: the uplifted binary is a copy, not a hardlink (new layout).
+    #[test]
+    fn uplifted_copy_new_layout() {
+        let p = scratch("new").join("debug");
+        write(&p.join(".cargo-lock"), b"");
+        for (h, body) in [("5924d2bae08038d1", &b"old binary"[..]), ("5ecac12b39875d1d", &b"new binary"[..])] {
+            write(&p.join(format!("build/demobin/{h}/fingerprint/bin-demobin")), b"x");
+            write(&p.join(format!("build/demobin/{h}/out/demobin")), body);
+        }
+        write(&p.join("demobin"), b"new binary"); // a copy of the second one
+        let scanned = vec![(p.clone(), scan_profile(&p))];
+        assert_eq!(resolve_uplifted(&p.join("demobin"), "demobin", &scanned), vec![(p.clone(), "5ecac12b39875d1d".to_string())]);
+        assert_eq!(profile_of(&p.join("demobin")), Some(p.clone()));
+    }
+
+    /// Same, classic layout: deps/demobin-<hash>.
+    #[test]
+    fn uplifted_copy_old_layout() {
+        let p = scratch("old").join("debug");
+        write(&p.join(".cargo-lock"), b"");
+        for (h, body) in [("1111111111111111", &b"aaaa"[..]), ("2222222222222222", &b"bbbb"[..])] {
+            write(&p.join(format!(".fingerprint/demobin-{h}/bin-demobin")), b"x");
+            write(&p.join(format!("deps/demobin-{h}")), body);
+        }
+        write(&p.join("demobin"), b"aaaa"); // same size as both, content of the first
+        let scanned = vec![(p.clone(), scan_profile(&p))];
+        assert_eq!(resolve_uplifted(&p.join("demobin"), "demobin", &scanned), vec![(p.clone(), "1111111111111111".to_string())]);
+    }
+
+    /// Issue #1: a lib message lists the uplifted copy and the in-layout file; the
+    /// copy must not make the package unresolvable.
+    #[test]
+    fn lib_message_names_its_unit() {
+        let msg = br#"{"reason":"compiler-artifact","package_id":"path+file:///x/demo#0.1.0","filenames":["/x/target/debug/libdemo.rlib","/x/target/debug/build/demo/a470ebe7329fb237/out/libdemo-a470ebe7329fb237.rmeta"],"executable":null,"fresh":false}"#;
+        let mut live = Live::default();
+        assert!(handle_message(msg, &mut live));
+        assert!(live.uplifted.is_empty());
+        assert!(live.hashes[Path::new("/x/target/debug")].contains("a470ebe7329fb237"));
     }
 
     #[test]
