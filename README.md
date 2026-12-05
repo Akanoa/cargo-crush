@@ -22,8 +22,17 @@ running 42 tests
 
 ## Install
 
+From [crates.io](https://crates.io/crates/cargo-crush):
+
 ```sh
-cargo install --git https://gitlab.com/akanoa-test/cargo-crush.git
+cargo install cargo-crush --locked
+```
+
+`--locked` builds with the exact dependency versions cargo-crush was tested
+with. To get the latest development version:
+
+```sh
+cargo install --git https://github.com/Akanoa/cargo-crush.git --locked
 ```
 
 Requires Rust 1.89 or later to build (it uses `File::try_lock`). Linux and other
