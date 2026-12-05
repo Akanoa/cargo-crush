@@ -11,4 +11,4 @@ categories = ["development-tools::cargo-plugins", "command-line-utilities"]
 
 [dependencies]
 serde_json = "1"
-toml = "0.9"
+toml = "1"
