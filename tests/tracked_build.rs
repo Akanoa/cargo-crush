@@ -288,3 +288,111 @@ fn analyze_reads_relative_cargo_home() {
     assert!(out.status.success(), "{log}");
     assert!(log.contains("rustflags use target-cpu=native") && log.contains(home), "{log}");
 }
+
+/// Exercise both Cargo layouts independently of the installed toolchain.
+#[test]
+fn gc_preview_and_cleanup_agree_on_debug_files_and_caches() {
+    let dir = project("gcpreview", "--bin");
+    for (profile, classic) in [("debug", true), ("release", false)] {
+        let p = dir.join("target").join(profile);
+        let old = "1111111111111111";
+        let live = "2222222222222222";
+        let files = |hash: &str| {
+            let (fingerprint, base) = if classic {
+                (
+                    p.join(format!(".fingerprint/demo-{hash}")),
+                    p.join(format!("deps/demo-{hash}")),
+                )
+            } else {
+                let unit = p.join(format!("build/demo/{hash}"));
+                (unit.join("fingerprint"), unit.join("out/demo"))
+            };
+            [
+                fingerprint.join("bin-demo"),
+                base.with_extension("exe"),
+                base.with_extension("pdb"),
+                base.with_extension("d"),
+            ]
+        };
+        for file in files(old).into_iter().chain(files(live)) {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, b"artifact").unwrap();
+        }
+        let cache = p.join("incremental/demo-123");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(p.join(".cargo-lock"), b"").unwrap();
+        let state = p.join(".crush-state.json");
+        let before = serde_json::json!({ (old): 1, (live): u64::MAX }).to_string();
+        fs::write(&state, &before).unwrap();
+
+        let preview = crush(&dir, &["--dry-run", "--keep-incremental", "0", "gc"]);
+        assert!(
+            preview.contains("1 stale unit(s), 1 incremental cache(s), would free"),
+            "{preview}"
+        );
+        assert_eq!(fs::read_to_string(&state).unwrap(), before);
+        assert!(cache.exists());
+        for path in files(old).into_iter().chain(files(live)) {
+            assert_eq!(fs::read(path).unwrap(), b"artifact");
+        }
+
+        let log = crush(&dir, &["--keep-incremental", "0", "gc"]);
+        assert!(log.contains("1 stale unit(s), 1 incremental cache(s), freed"), "{log}");
+        assert!(!cache.exists());
+        assert!(files(old).iter().all(|file| !file.exists()));
+        assert!(files(live).iter().all(|file| file.is_file()));
+        let after: serde_json::Value = serde_json::from_slice(&fs::read(state).unwrap()).unwrap();
+        assert!(after["units"].get(old).is_none());
+        assert!(after["units"].get(live).is_some());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn locked_cache_is_reported_only_after_successful_removal() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = project("busycache", "--bin");
+    let profile = dir.join("target/debug");
+    let cache = profile.join("incremental/demo-123");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(profile.join(".cargo-lock"), b"").unwrap();
+    let file = cache.join("work-products.bin");
+    fs::write(&file, [42u8; 8192]).unwrap();
+    let lock = fs::OpenOptions::new().read(true).share_mode(1).open(&file).unwrap();
+    let args = ["--verbose", "--keep-incremental", "0", "gc"];
+    let blocked = crush(&dir, &args);
+    assert!(
+        blocked.contains("cannot remove") && !blocked.contains("freed"),
+        "{blocked}"
+    );
+    assert!(file.exists());
+    drop(lock);
+    let retry = crush(&dir, &args);
+    assert!(retry.contains("1 incremental cache(s), freed"), "{retry}");
+    assert!(!cache.exists());
+}
+
+#[test]
+fn failed_build_preserves_previous_dependency_and_state() {
+    let dir = two_variant_workspace("failedbuild");
+    crush_build(&dir, "first");
+    let previous = units(&dir, "shared");
+    assert_eq!(previous.len(), 1);
+    let state = dir.join("target/debug/.crush-state.json");
+    let before = fs::read(&state).unwrap();
+
+    // Cargo emits the new dependency artifact before the application fails.
+    fs::write(dir.join("app/src/main.rs"), r#"compile_error!("intentional failure");"#).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_cargo-crush"))
+        .args(["--verbose", "build"])
+        .current_dir(&dir)
+        .env("RUSTFLAGS", "--cfg second")
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && log.contains("intentional failure"), "{log}");
+    let remaining = units(&dir, "shared");
+    assert!(remaining.len() > 1 && remaining.contains(&previous[0]), "{remaining:?}");
+    assert_eq!(fs::read(state).unwrap(), before);
+}
