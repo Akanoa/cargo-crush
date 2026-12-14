@@ -58,3 +58,9 @@ pub(crate) fn reclaimable_bytes(path: &Path, meta: &Metadata) -> u64 {
         0
     }
 }
+
+pub(crate) fn is_link(meta: &Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}

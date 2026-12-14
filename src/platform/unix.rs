@@ -23,3 +23,7 @@ pub(crate) fn reclaimable_bytes(_path: &Path, meta: &Metadata) -> u64 {
 pub(crate) fn file_id(_path: &Path, meta: &Metadata) -> Option<(u64, u64)> {
     Some((meta.dev(), meta.ino()))
 }
+
+pub(crate) fn is_link(meta: &Metadata) -> bool {
+    meta.is_symlink()
+}

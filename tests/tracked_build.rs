@@ -164,3 +164,76 @@ fn superseded_variant_of_one_command_is_crushed() {
     let left = units(&dir, "shared");
     assert_eq!(left.len(), baseline, "the old build variant should be gone, got {left:?}\n{log}");
 }
+
+#[test]
+fn gc_skips_a_profile_while_cargo_is_building() {
+    use std::time::{Duration, Instant};
+
+    let dir = project("busy", "--bin");
+    fs::write(
+        dir.join("build.rs"),
+        r#"fn main() {
+            std::fs::write("ready", b"").unwrap();
+            for _ in 0..300 {
+                if std::path::Path::new("release").exists() { return; }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            panic!("test did not release build script");
+        }"#,
+    ).unwrap();
+    let mut cargo = Command::new("cargo")
+        .args(["build", "--quiet"])
+        .current_dir(&dir)
+        .env_remove("CARGO_TARGET_DIR")
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while !dir.join("ready").exists() {
+        assert!(cargo.try_wait().unwrap().is_none(), "build exited early");
+        assert!(start.elapsed() < Duration::from_secs(60), "build did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let stderr = crush(&dir, &["--verbose", "gc"]);
+    fs::write(dir.join("release"), b"").unwrap();
+    assert!(cargo.wait().unwrap().success());
+    assert!(stderr.contains("in use by another cargo"), "{stderr}");
+    assert!(!dir.join("target/debug/.crush-state.json").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn gc_does_not_follow_junctions() {
+    let dir = project("junctions", "--bin");
+    let profile = dir.join("target/debug");
+    let external = dir.join("external");
+    fs::create_dir_all(&profile).unwrap();
+    fs::create_dir(&external).unwrap();
+    fs::write(profile.join(".cargo-lock"), b"").unwrap();
+    let sentinel = external.join("demo-1234");
+    fs::write(&sentinel, b"keep").unwrap();
+    let status = Command::new("cmd.exe")
+        .current_dir(&dir)
+        .args(["/d", "/c", "mklink", "/J", r"target\debug\incremental", "external"])
+        .output()
+        .unwrap();
+    assert!(status.status.success(), "{status:?}");
+    crush(&dir, &["--keep-incremental", "0", "gc"]);
+    assert!(profile.join(".crush-state.json").exists());
+    assert_eq!(fs::read(sentinel).unwrap(), b"keep");
+    fs::remove_dir(profile.join("incremental")).unwrap();
+}
+
+#[test]
+fn gc_preserves_corrupt_state_and_skips_deletion() {
+    let dir = project("badstate", "--bin");
+    let profile = dir.join("target/debug");
+    let cache = profile.join("incremental/demo-1234");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(profile.join(".cargo-lock"), b"").unwrap();
+    let state = profile.join(".crush-state.json");
+    fs::write(&state, b"{").unwrap();
+    let stderr = crush(&dir, &["--keep-incremental", "0", "gc"]);
+    assert!(stderr.contains("cannot read state"), "{stderr}");
+    assert!(cache.exists());
+    assert_eq!(fs::read(state).unwrap(), b"{");
+}
