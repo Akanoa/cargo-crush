@@ -1280,6 +1280,32 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A hardlink identifies its producer even when another build has identical bytes.
+    /// A plain copy leaves both candidates live.
+    #[test]
+    fn identical_outputs_resolve_by_identity_before_content() {
+        let p = scratch("identical");
+        let hashes = ["1111111111111111", "2222222222222222"];
+        for h in hashes {
+            write(&p.join(format!("deps/demo-{h}.exe")), b"same");
+        }
+        let published = p.join("demo.exe");
+        let producer = p.join(format!("deps/demo-{}.exe", hashes[1]));
+        let scanned = vec![(p.clone(), scan_profile(&p))];
+        fs::hard_link(&producer, &published).unwrap();
+        assert_eq!(
+            resolve_uplifted(&published, "demo", &scanned),
+            vec![(p.clone(), hashes[1].to_string())]
+        );
+        fs::remove_file(&published).unwrap();
+        fs::copy(&producer, &published).unwrap();
+        assert_eq!(
+            resolve_uplifted(&published, "demo", &scanned),
+            hashes.map(|h| (p.clone(), h.to_string()))
+        );
+        fs::remove_dir_all(p).unwrap();
+    }
+
     #[test]
     fn artifact_names() {
         assert!(same_artifact_name("demobin", "demobin"));
