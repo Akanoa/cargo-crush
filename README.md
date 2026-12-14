@@ -35,14 +35,25 @@ with. To get the latest development version:
 cargo install --git https://github.com/Akanoa/cargo-crush.git --locked
 ```
 
-Requires Rust 1.89 or later to build (it uses `File::try_lock`). Linux and other
-Unix systems only.
+Requires Rust 1.89 or later to build (it uses `File::try_lock`). Supported
+platforms include Linux, macOS and Windows (x86-64 MSVC).
 
-To use it for every cargo command:
+On Windows, install from the root of this checkout to get Windows support.
+Then preview cleanup from a Cargo project in PowerShell.
+
+```powershell
+cargo install --path . --locked
+cargo crush --dry-run gc
+```
+
+To use it for every cargo command in a POSIX shell:
 
 ```sh
 alias cargo=cargo-crush
 ```
+
+In PowerShell, set the alias for the current session with
+`Set-Alias -Name cargo -Value cargo-crush`.
 
 Commands that build nothing (`fmt`, `update`, `add`, …) pass through to cargo
 untouched.
@@ -125,7 +136,9 @@ Options come **before** the cargo subcommand.
    Diagnostics are still rendered by cargo on stderr as usual; the JSON
    messages on stdout list every unit the build used, fresh or rebuilt, with
    its hash. Uplifted artifacts (`target/debug/mybin`) are matched to their
-   unit by inode when cargo hardlinks them, else by name, size and content.
+   unit by file identity when cargo hardlinks them (device and inode on Unix,
+   volume and file ID on Windows). For copies, cargo-crush compares the name,
+   size and contents.
 2. **Remember per command.** The units are recorded under the command's
    *signature*: the subcommand plus the options that select what is built and
    how (`-p`, `--features`, `--release`, `--target`, `--profile`…), e.g.
@@ -185,7 +198,13 @@ cargo-crush: kept 42 unit(s) still used by other commands: `build`
 - Both target directory layouts are supported: the classic one
   (`deps/`, `.fingerprint/`, `build/<pkg>-<hash>/`) and the newer
   `build/<pkg>/<hash>/` one.
-- `--dry-run` shows everything before you trust it.
+- On Windows, cleanup skips directory junctions and other reparse points
+  during scanning. Keep the target directory on a regular filesystem path.
+- If Windows locks an artifact, cargo-crush reports the failure and keeps
+  the unit in its history. Close the program or debugger and run
+  `cargo crush gc` again. A failed removal adds nothing to the reported
+  space savings.
+- `--dry-run` previews cleanup without deleting files or updating history.
 
 ## Limitations
 
@@ -193,10 +212,12 @@ cargo-crush: kept 42 unit(s) still used by other commands: `build`
   If it uses other features than your terminal builds, its copies may be
   crushed and rebuilt. Give it its own directory:
   `"rust-analyzer.cargo.targetDir": true`.
-- Uplifted artifacts (`target/debug/mybin`) are matched to their unit by inode
-  when cargo hardlinks them, else by name, size and content (cargo copies them
-  on macOS). If none matches, the newest copy of each unit of that package is
-  kept, as `gc` does.
+- If several units produce identical copies of an artifact, cargo-crush
+  keeps all matches. If none matches, it keeps the newest copy of each
+  unit of that package, as `gc` does.
+- On Windows, MSVC debug symbols (`.pdb`) and import libraries (`.dll.lib`)
+  follow their build unit. The space estimate excludes files with other
+  hard links and files whose allocation size could not be read.
 - `--message-format=short`/`human` disables tracking: the command just runs.
 
 ## Reducing what gets built in the first place
