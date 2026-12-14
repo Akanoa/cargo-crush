@@ -484,8 +484,7 @@ fn classify(kinds: &BTreeSet<String>, artifacts: &[PathBuf]) -> &'static str {
         let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("");
         match ext {
             "rlib" | "so" | "dylib" | "a" | "wasm" | "exe" | "dll" => true,
-            "" => platform::is_executable(p),
-            _ => false,
+            _ => platform::is_executable(p),
         }
     });
     if full { "full" } else { "meta" }
@@ -746,7 +745,7 @@ struct Report {
 
 fn disk_usage(p: &Path) -> u64 {
     let Ok(m) = fs::symlink_metadata(p) else { return 0 };
-    let own = platform::reclaimable_bytes(&m);
+    let own = platform::reclaimable_bytes(p, &m);
     if m.is_dir() {
         own + read_dir(p).iter().map(|e| disk_usage(&e.path())).sum::<u64>()
     } else {
@@ -964,6 +963,7 @@ fn same_content(a: &Path, b: &Path) -> bool {
 /// and content. Several matches (identical outputs) are all returned.
 fn resolve_uplifted(file: &Path, pkg: &str, scanned: &[(PathBuf, BTreeMap<String, Unit>)]) -> Vec<(PathBuf, String)> {
     let Ok(meta) = fs::metadata(file) else { return vec![] };
+    let id = platform::file_id(file, &meta);
     let mut by_name = vec![];
     let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
     for (p, units) in scanned {
@@ -973,11 +973,14 @@ fn resolve_uplifted(file: &Path, pkg: &str, scanned: &[(PathBuf, BTreeMap<String
             }
             for a in &u.artifacts {
                 let Ok(am) = fs::metadata(a) else { continue };
-                if platform::same_file(&am, &meta) {
+                if am.len() != meta.len() {
+                    continue;
+                }
+                if id.is_some() && platform::file_id(a, &am) == id {
                     return vec![(p.clone(), h.clone())];
                 }
                 let aname = a.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if am.len() == meta.len() && same_artifact_name(aname, name) {
+                if same_artifact_name(aname, name) {
                     by_name.push((p.clone(), h.clone(), a.clone()));
                 }
             }
@@ -1155,6 +1158,28 @@ mod tests {
     fn write(p: &Path, content: &[u8]) {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, content).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_artifact_metadata() {
+        let dir = scratch("windows metadata");
+        let file = dir.join("demo.EXE");
+        let link = dir.join("demo-link.exe");
+        let copy = dir.join("demo-copy.exe");
+        fs::write(&file, [42u8; 8192]).unwrap();
+        fs::hard_link(&file, &link).unwrap();
+        fs::copy(&file, &copy).unwrap();
+
+        let id = |p: &Path| platform::file_id(p, &fs::metadata(p).unwrap()).unwrap();
+        assert!(platform::is_executable(&file));
+        assert!(!platform::is_executable(&dir.join("demo.pdb")));
+        assert_eq!(id(&file), id(&link));
+        assert_ne!(id(&file), id(&copy));
+        assert_eq!(disk_usage(&file), 0);
+        fs::remove_file(link).unwrap();
+        assert!(disk_usage(&file) > 0);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
