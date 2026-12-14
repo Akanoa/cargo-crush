@@ -237,3 +237,54 @@ fn gc_preserves_corrupt_state_and_skips_deletion() {
     assert!(cache.exists());
     assert_eq!(fs::read(state).unwrap(), b"{");
 }
+
+#[cfg(target_env = "msvc")]
+#[test]
+fn msvc_library_in_custom_target_dir() {
+    let dir = project("winlib", "--lib");
+    let manifest = dir.join("Cargo.toml");
+    let mut contents = fs::read_to_string(&manifest).unwrap();
+    contents.push_str("\n[lib]\ncrate-type = [\"cdylib\", \"staticlib\"]\n");
+    fs::write(manifest, contents).unwrap();
+    fs::write(dir.join("src/lib.rs"), r#"#[unsafe(no_mangle)] pub extern "C" fn exported() {}"#).unwrap();
+
+    let custom = dir.join("sortie été");
+    let target = custom.join("target");
+    for cfg in ["first", "second"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_cargo-crush"))
+            .args(["--verbose", "build"])
+            .current_dir(&dir)
+            .env("CARGO_TARGET_DIR", &target)
+            .env("RUSTFLAGS", format!("--cfg {cfg} -Cdebuginfo=2"))
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{log}");
+        assert_eq!(units(&custom, "winlib").len(), 1, "{log}");
+        for ext in ["dll", "lib", "dll.lib", "dll.exp", "pdb"] {
+            assert!(target.join(format!("debug/winlib.{ext}")).is_file(), "{ext}: {log}");
+        }
+    }
+}
+
+#[test]
+fn analyze_reads_relative_cargo_home() {
+    let dir = project("homeconfig", "--lib");
+    let home = "cargo été";
+    fs::create_dir(dir.join(home)).unwrap();
+    fs::write(
+        dir.join(home).join("config.toml"),
+        "[build]\nrustflags = [\"-Ctarget-cpu=native\"]\n",
+    ).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_cargo-crush"))
+        .arg("analyze")
+        .current_dir(&dir)
+        .env("CARGO_HOME", home)
+        .env("CARGO_NET_OFFLINE", "true")
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .unwrap();
+    let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{log}");
+    assert!(log.contains("rustflags use target-cpu=native") && log.contains(home), "{log}");
+}

@@ -321,7 +321,9 @@ fn handle_message(line: &[u8], live: &mut Live) -> bool {
                 .as_array()
                 .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
                 .unwrap_or_default();
-            if let Some(e) = v["executable"].as_str() {
+            if let Some(e) = v["executable"].as_str()
+                && !paths.contains(&e)
+            {
                 paths.push(e);
             }
             // One message is one unit. If any of its paths carries the unit hash, the
@@ -373,17 +375,11 @@ fn is_hash(s: &str) -> bool {
 
 /// `libfoo-0123456789abcdef.rlib` / `foo-0123456789abcdef` -> hash.
 fn hash_in_name(name: &str) -> Option<String> {
-    let b = name.as_bytes();
-    let mut i = 0;
-    while let Some(off) = name[i..].find('-') {
-        let start = i + off + 1;
-        let end = start + 16;
-        if end <= b.len() && is_hash(&name[start..end]) && (end == b.len() || b[end] == b'.') {
-            return Some(name[start..end].to_string());
-        }
-        i = start;
-    }
-    None
+    name.match_indices('-').find_map(|(i, _)| {
+        let suffix = &name[i + 1..];
+        let hash = suffix.get(..16)?;
+        (is_hash(hash) && (suffix.len() == 16 || suffix.as_bytes()[16] == b'.')).then(|| hash.to_owned())
+    })
 }
 
 /// Find (profile dir, unit hash) for a path inside a build dir, any cargo layout.
@@ -487,10 +483,14 @@ fn classify(kinds: &BTreeSet<String>, artifacts: &[PathBuf]) -> &'static str {
         return "run";
     }
     let full = artifacts.iter().any(|p| {
-        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("");
+        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
         match ext {
             "rlib" | "so" | "dylib" | "a" | "wasm" | "exe" | "dll" => true,
+            // MSVC static libraries are full outputs. A DLL import library is a sidecar.
+            _ if ext.eq_ignore_ascii_case("lib") => !p.file_stem()
+                .and_then(|stem| Path::new(stem).extension())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("dll")),
+            _ if ext.eq_ignore_ascii_case("dll") => true,
             _ => platform::is_executable(p),
         }
     });
@@ -1192,6 +1192,7 @@ mod tests {
         assert_eq!(hash_in_name("libitoa-6e6c27b4a21bd6d8.rlib").as_deref(), Some("6e6c27b4a21bd6d8"));
         assert_eq!(hash_in_name("t1-e7870429c4e02439").as_deref(), Some("e7870429c4e02439"));
         assert_eq!(hash_in_name("aho-corasick-5c3a0d3c05376f3f").as_deref(), Some("5c3a0d3c05376f3f"));
+        assert_eq!(hash_in_name("demo-123456789012345é-0123456789abcdef.pdb").as_deref(), Some("0123456789abcdef"));
         assert_eq!(hash_in_name("demo"), None);
         assert_eq!(hash_in_name("build_script_build"), None);
     }
@@ -1212,6 +1213,30 @@ mod tests {
             Some((PathBuf::from("/t/debug"), "bc7e38ac2e9ae9a1".into()))
         );
         assert_eq!(l("/t/debug/demo"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_locations() {
+        for root in [r"C:\projets été", r"\\server\share\projets été", r"\\?\C:\projets été"] {
+            let profile = Path::new(root).join("debug");
+            for file in [r"deps\demo-0123456789abcdef.dll.lib", r"build\demo\0123456789abcdef\out\demo.pdb"] {
+                assert_eq!(locate(&profile.join(file)), Some((profile.clone(), "0123456789abcdef".into())));
+            }
+        }
+    }
+
+    #[test]
+    fn msvc_artifacts() {
+        let kinds = BTreeSet::new();
+        for name in ["demo.lib", "demo.DLL", "demo.exe"] {
+            assert_eq!(classify(&kinds, &[name.into()]), "full");
+        }
+        for ext in ["dll.lib", "dll.exp", "pdb", "d"] {
+            let name = format!("demo-0123456789abcdef.{ext}");
+            assert_eq!(classify(&kinds, &[name.clone().into()]), "meta");
+            assert!(same_artifact_name(&name, &format!("demo.{ext}")));
+        }
     }
 
     #[test]
