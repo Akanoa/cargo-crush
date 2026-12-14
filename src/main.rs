@@ -12,12 +12,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod analyze;
+mod platform;
 
 const HELP: &str = "\
 cargo-crush: run a cargo command, then delete the build artifacts it made obsolete
@@ -484,9 +484,7 @@ fn classify(kinds: &BTreeSet<String>, artifacts: &[PathBuf]) -> &'static str {
         let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("");
         match ext {
             "rlib" | "so" | "dylib" | "a" | "wasm" | "exe" | "dll" => true,
-            "" => fs::symlink_metadata(p)
-                .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-                .unwrap_or(false),
+            "" => platform::is_executable(p),
             _ => false,
         }
     });
@@ -748,8 +746,7 @@ struct Report {
 
 fn disk_usage(p: &Path) -> u64 {
     let Ok(m) = fs::symlink_metadata(p) else { return 0 };
-    // Count a hardlinked file only when this is its last link (else nothing is freed).
-    let own = if m.is_file() && m.nlink() > 1 { 0 } else { m.blocks() * 512 };
+    let own = platform::reclaimable_bytes(&m);
     if m.is_dir() {
         own + read_dir(p).iter().map(|e| disk_usage(&e.path())).sum::<u64>()
     } else {
@@ -976,7 +973,7 @@ fn resolve_uplifted(file: &Path, pkg: &str, scanned: &[(PathBuf, BTreeMap<String
             }
             for a in &u.artifacts {
                 let Ok(am) = fs::metadata(a) else { continue };
-                if (am.dev(), am.ino()) == (meta.dev(), meta.ino()) {
+                if platform::same_file(&am, &meta) {
                     return vec![(p.clone(), h.clone())];
                 }
                 let aname = a.file_name().and_then(|n| n.to_str()).unwrap_or("");
