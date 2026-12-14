@@ -450,7 +450,14 @@ impl Unit {
     }
 }
 
+fn plain_dir(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !platform::is_link(&m))
+}
+
 fn read_dir(p: &Path) -> Vec<fs::DirEntry> {
+    if !plain_dir(p) {
+        return vec![];
+    }
     fs::read_dir(p).map(|r| r.flatten().collect()).unwrap_or_default()
 }
 
@@ -517,6 +524,9 @@ fn scan_profile(p: &Path) -> BTreeMap<String, Unit> {
                 continue;
             }
             let dir = sub.path();
+            if !plain_dir(&dir) {
+                continue;
+            }
             let u = units.entry(h).or_insert_with(|| new_unit(name.clone()));
             u.kinds = fingerprint_kinds(&dir.join("fingerprint"));
             u.mtime = mtime(&dir.join("fingerprint"));
@@ -583,15 +593,25 @@ struct CommandUse {
     hashes: BTreeSet<String>,
 }
 
-fn load_state(p: &Path) -> State {
-    let Some(v) = fs::read(p.join(STATE_FILE)).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-    else {
-        return State::default();
+fn load_state(p: &Path) -> io::Result<State> {
+    let path = p.join(STATE_FILE);
+    let bytes = match fs::symlink_metadata(&path) {
+        Ok(m) if m.is_file() && !platform::is_link(&m) => fs::read(path)?,
+        Ok(_) => return Err(io::Error::other("expected a regular state file")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(State::default()),
+        Err(e) => return Err(e),
     };
+    let v: serde_json::Value = serde_json::from_slice(&bytes)?;
+    if !v.is_object()
+        || v.get("units").is_some_and(|units| !units.is_object())
+        || v.get("version").is_some_and(|version| version != 2 || !v["units"].is_object() || !v["commands"].is_object())
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid state format"));
+    }
     let nums = |o: &serde_json::Map<String, serde_json::Value>| -> HashMap<String, u64> {
         o.iter().filter_map(|(k, v)| v.as_u64().map(|n| (k.clone(), n))).collect()
     };
-    match v.get("units").and_then(|u| u.as_object()) {
+    Ok(match v.get("units").and_then(|u| u.as_object()) {
         // version 2
         Some(units) => State {
             units: nums(units),
@@ -612,10 +632,10 @@ fn load_state(p: &Path) -> State {
         },
         // version 1 (0.2.x): a flat {hash: last_used} object
         None => State { units: v.as_object().map(nums).unwrap_or_default(), commands: BTreeMap::new() },
-    }
+    })
 }
 
-fn save_state(p: &Path, state: &State) {
+fn save_state(p: &Path, state: &State) -> io::Result<()> {
     use serde_json::{Value, json};
     let units: serde_json::Map<String, Value> = state.units.iter().map(|(k, v)| (k.clone(), (*v).into())).collect();
     let commands: serde_json::Map<String, Value> = state
@@ -624,10 +644,16 @@ fn save_state(p: &Path, state: &State) {
         .map(|(sig, c)| (sig.clone(), json!({ "last": c.last, "hashes": c.hashes })))
         .collect();
     let doc = json!({ "version": 2, "units": units, "commands": commands });
-    let tmp = p.join(".crush-state.json.tmp");
-    if fs::write(&tmp, doc.to_string()).is_ok() {
-        let _ = fs::rename(&tmp, p.join(STATE_FILE));
+    // Exclusive creation avoids truncating an existing file through a link.
+    let tmp = p.join(format!(".crush-state.{}.tmp", std::process::id()));
+    let mut file = File::create_new(&tmp)?;
+    let written = file.write_all(doc.to_string().as_bytes());
+    drop(file);
+    let result = written.and_then(|()| fs::rename(&tmp, p.join(STATE_FILE)));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
     }
+    result
 }
 
 /// What makes two invocations "the same command" for the purpose of keeping
@@ -706,8 +732,10 @@ fn lock_profile(p: &Path) -> Option<Vec<File>> {
     let mut held = vec![];
     for name in [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"] {
         let path = p.join(name);
-        if !path.exists() {
-            continue;
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() && !platform::is_link(&m) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            _ => return None,
         }
         let f = OpenOptions::new().read(true).write(true).open(&path).ok()?;
         let deadline = SystemTime::now() + Duration::from_secs(3);
@@ -722,7 +750,7 @@ fn lock_profile(p: &Path) -> Option<Vec<File>> {
         }
         held.push(f);
     }
-    Some(held)
+    (!held.is_empty()).then_some(held)
 }
 
 // ---------------------------------------------------------------------------
@@ -745,6 +773,9 @@ struct Report {
 
 fn disk_usage(p: &Path) -> u64 {
     let Ok(m) = fs::symlink_metadata(p) else { return 0 };
+    if platform::is_link(&m) {
+        return 0;
+    }
     let own = platform::reclaimable_bytes(p, &m);
     if m.is_dir() {
         own + read_dir(p).iter().map(|e| disk_usage(&e.path())).sum::<u64>()
@@ -753,17 +784,34 @@ fn disk_usage(p: &Path) -> u64 {
     }
 }
 
-fn remove(p: &Path, opts: &Opts, report: &mut Report) {
-    report.bytes += disk_usage(p);
+fn remove(p: &Path, opts: &Opts, report: &mut Report) -> bool {
     if !opts.silent && (opts.verbose || opts.dry_run) {
         eprintln!("  {} {}", if opts.dry_run { "would remove" } else { "removing" }, p.display());
     }
-    if !opts.dry_run {
-        let r = if p.is_dir() { fs::remove_dir_all(p) } else { fs::remove_file(p) };
-        if let Err(e) = r
-            && e.kind() != io::ErrorKind::NotFound {
+    let result = fs::symlink_metadata(p).and_then(|meta| {
+        if platform::is_link(&meta) {
+            return Err(io::Error::other("skipping link or reparse point"));
+        }
+        let bytes = disk_usage(p);
+        if !opts.dry_run {
+            if meta.is_dir() {
+                fs::remove_dir_all(p)?;
+            } else {
+                fs::remove_file(p)?;
+            }
+        }
+        report.bytes += bytes;
+        Ok(())
+    });
+    match result {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Err(e) => {
+            if !opts.silent {
                 eprintln!("cargo-crush: cannot remove {}: {e}", p.display());
             }
+            false
+        }
     }
 }
 
@@ -785,7 +833,15 @@ fn crush_profile(
         return;
     };
     let units = scan_profile(p);
-    let mut state = load_state(p);
+    let mut state = match load_state(p) {
+        Ok(state) => state,
+        Err(e) => {
+            if !opts.silent {
+                eprintln!("cargo-crush: cannot read state in {}, skipping cleanup: {e}", p.display());
+            }
+            return;
+        }
+    };
     let now = now_secs();
     let cutoff = now.saturating_sub(opts.max_age.as_secs());
     let empty = HashSet::new();
@@ -865,19 +921,22 @@ fn crush_profile(
         }
     }
 
-    for h in &doomed {
-        for path in &units[h].paths {
-            remove(path, opts, report);
+    // Try old-layout artifacts before fingerprints so a locked file can be retried.
+    doomed.retain(|h| {
+        let removed = units[h].paths.iter().rev().all(|path| remove(path, opts, report));
+        if removed {
+            report.units += 1;
         }
-        report.units += 1;
-        state.units.remove(h);
-    }
+        removed
+    });
     state.units.retain(|h, _| units.contains_key(h) && !doomed.contains(h));
     for c in state.commands.values_mut() {
         c.hashes.retain(|h| units.contains_key(h) && !doomed.contains(h));
     }
-    if !opts.dry_run {
-        save_state(p, &state);
+    if !opts.dry_run
+        && let Err(e) = save_state(p, &state)
+    {
+        eprintln!("cargo-crush: cannot save state in {}: {e}", p.display());
     }
 
     // 3. Incremental caches: <crate>-<id>/, no way to map them to units, so keep
@@ -894,8 +953,7 @@ fn crush_profile(
         dirs.sort_by_key(|d| std::cmp::Reverse(d.0));
         for (i, (t, path)) in dirs.iter().enumerate() {
             let touched_now = build_start.is_some_and(|s| *t >= s);
-            if !touched_now && (i >= opts.keep_incremental || *t < cutoff_t) {
-                remove(path, opts, report);
+            if !touched_now && (i >= opts.keep_incremental || *t < cutoff_t) && remove(path, opts, report) {
                 report.caches += 1;
             }
         }
@@ -907,12 +965,15 @@ fn profiles_under(root: &Path) -> Vec<PathBuf> {
     let mut out = vec![];
     for e in read_dir(root) {
         let d = e.path();
+        if !plain_dir(&d) {
+            continue;
+        }
         if d.join(".cargo-lock").exists() {
             out.push(d);
-        } else if d.is_dir() {
+        } else {
             // target/<triple>/<profile>
             for e2 in read_dir(&d) {
-                if e2.path().join(".cargo-lock").exists() {
+                if plain_dir(&e2.path()) && e2.path().join(".cargo-lock").exists() {
                     out.push(e2.path());
                 }
             }
@@ -994,6 +1055,18 @@ fn crush_after_build(live: &Live, command: &str, start: SystemTime, opts: &Opts)
     // but uplifted paths), plus their siblings (age-based only).
     let mut profiles: BTreeSet<PathBuf> = live.hashes.keys().cloned().collect();
     profiles.extend(live.uplifted.iter().filter_map(|(f, _)| profile_of(f)));
+    // Cargo messages can name a profile directly, bypassing profiles_under.
+    profiles.retain(|p| {
+        for dir in p.ancestors().take(4) {
+            if !plain_dir(dir) {
+                return false;
+            }
+            if dir.join("CACHEDIR.TAG").exists() {
+                break;
+            }
+        }
+        true
+    });
     let roots: BTreeSet<PathBuf> = profiles.iter().filter_map(|p| root_of(p)).collect();
     for r in &roots {
         profiles.extend(profiles_under(r));
@@ -1092,7 +1165,7 @@ fn print_report(r: &Report, opts: &Opts) {
             cmds.join(", ")
         );
     }
-    if r.units == 0 && r.caches == 0 {
+    if r.units == 0 && r.caches == 0 && r.bytes == 0 {
         if opts.verbose {
             eprintln!(
                 "\x1b[1;32m     Crushed\x1b[0m nothing: {} unit(s) in use, {} profile dir(s) checked",
@@ -1250,15 +1323,71 @@ mod tests {
         assert_ne!(sig(&["check"]), sig(&["clippy"]));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn locked_artifact_is_retried() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let p = scratch("locked-artifact");
+        write(&p.join(".cargo-lock"), b"");
+        let old = "0123456789abcdef";
+        let live = "123456789abcdef0";
+        for h in [old, live] {
+            write(&p.join(format!(".fingerprint/demo-{h}/bin-demo")), b"x");
+            write(&p.join(format!("deps/demo-{h}.exe")), &[1; 8192]);
+        }
+        let mut state = State::default();
+        state.units.insert(old.into(), now_secs());
+        save_state(&p, &state).unwrap();
+        let artifact = p.join(format!("deps/demo-{old}.exe"));
+        let lock = OpenOptions::new().read(true).share_mode(1).open(&artifact).unwrap();
+        let clean = |dry_run| {
+            let opts = Opts {
+                dry_run, keep: 0, keep_incremental: 0, max_age: Duration::from_secs(86400),
+                verbose: false, quiet: true, silent: true,
+            };
+            let mut report = Report::default();
+            let hashes = HashSet::from([live.to_string()]);
+            crush_profile(&p, Some(&hashes), Some("build"), &HashSet::new(), None, &opts, &mut report);
+            report
+        };
+        assert_eq!(clean(true).units, 1);
+        assert!(!load_state(&p).unwrap().units.contains_key(live));
+        let blocked = clean(false);
+        assert_eq!((blocked.units, blocked.bytes), (0, 0));
+        assert!(load_state(&p).unwrap().units.contains_key(old));
+        assert!(artifact.exists());
+        drop(lock);
+        assert_eq!(clean(false).units, 1);
+        assert!(!artifact.exists());
+        assert!(!load_state(&p).unwrap().units.contains_key(old));
+        fs::remove_dir_all(p).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_state_replace_preserves_previous_state() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let p = scratch("locked-state");
+        let path = p.join(STATE_FILE);
+        write(&path, b"{}");
+        let lock = OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+        assert!(save_state(&p, &State::default()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"{}");
+        assert_eq!(read_dir(&p).len(), 1);
+        drop(lock);
+        save_state(&p, &State::default()).unwrap();
+        fs::remove_dir_all(p).unwrap();
+    }
+
     #[test]
     fn state_v1_is_still_read() {
         let p = scratch("statev1");
         write(&p.join(STATE_FILE), br#"{"0123456789abcdef": 42}"#);
-        let st = load_state(&p);
+        let st = load_state(&p).unwrap();
         assert_eq!(st.units.get("0123456789abcdef"), Some(&42));
         assert!(st.commands.is_empty());
-        save_state(&p, &st);
-        assert_eq!(load_state(&p).units.get("0123456789abcdef"), Some(&42));
+        save_state(&p, &st).unwrap();
+        assert_eq!(load_state(&p).unwrap().units.get("0123456789abcdef"), Some(&42));
     }
 
     #[test]
