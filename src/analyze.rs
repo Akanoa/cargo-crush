@@ -110,8 +110,9 @@ impl Settings {
         let mut seen = HashSet::new();
         let cwd = env::current_dir().unwrap_or_else(|_| workspace_root.to_path_buf());
         let cargo_home = env::var_os("CARGO_HOME")
-            .map(PathBuf::from)
-            .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")));
+            .filter(|home| !home.is_empty())
+            .map(|home| cwd.join(home))
+            .or_else(|| env::home_dir().map(|home| home.join(".cargo")));
         let mut dirs: Vec<PathBuf> = cwd.ancestors().map(|a| a.join(".cargo")).collect();
         dirs.extend(cargo_home);
         for dir in dirs {
@@ -261,7 +262,7 @@ fn opt_level(v: &Value) -> Option<String> {
 
 const DEBUG_FIX: &str = "[profile.dev]\n          debug = \"line-tables-only\"   # backtraces keep file:line\n\n          [profile.dev.package.\"*\"]\n          debug = false                # no debug info for dependencies";
 
-fn check_profiles(s: &Settings, findings: &mut Vec<Finding>) {
+fn check_profiles(s: &Settings, host: &str, findings: &mut Vec<Finding>) {
     // Debug info.
     let dev = s.profile("dev", &["debug"]);
     let dev_level = dev.as_ref().map(|(v, _)| debug_level(v)).unwrap_or_else(|| "full".into());
@@ -269,8 +270,11 @@ fn check_profiles(s: &Settings, findings: &mut Vec<Finding>) {
     if heavy_debug(&dev_level) {
         findings.push(
             finding(Level::Warning, format!("dev and test builds carry `{dev_level}` debug info"), dev_at)
-                .detail("debug info is usually most of the size of every binary and test executable,")
-                .detail("and most of the work of each link: it is paid on every rebuild")
+                .detail(if host.ends_with("-windows-msvc") {
+                    "MSVC writes debug symbols to .pdb files. Check their size before reducing debug info."
+                } else {
+                    "debug info can account for much of the binary size and link time on each rebuild"
+                })
                 .fix(DEBUG_FIX),
         );
     }
@@ -666,7 +670,7 @@ pub fn run(cargo: &str, extra: &[String], opts: &Opts) -> ExitCode {
     let settings = Settings::load(&root);
     let members = members(&shallow);
     let mut findings = vec![];
-    check_profiles(&settings, &mut findings);
+    check_profiles(&settings, &host, &mut findings);
     check_targets(&members, &mut findings);
     check_sources(&members, &root, &mut findings);
     check_environment(&settings, &host, ver, &mut findings);
